@@ -5,7 +5,7 @@
 
 import { BALL, FORMATION, MATCH, PITCH, PITCH_CX, PITCH_CY, PLAYER, TEAMS } from './config.js';
 import { attackGoalX, aiTarget, bestPassTarget, homeSpot, tryTackle } from './ai.js';
-import { canTrap, clamp, dist, dribble, goalScored, passBall, separatePlayers, settleInNet, stepBall, stepPlayer, strikeBall } from './physics.js';
+import { canTrap, clamp, dist, dribble, goalScored, passBall, separatePlayers, settleInNet, stepBall, stepPlayer, strikeBall, trySave } from './physics.js';
 
 const CONFETTI_COLOURS = ['#f6a21c', '#2f8fe8', '#ffffff', '#ff5a5a', '#7ee081', '#ffd94d'];
 
@@ -19,6 +19,7 @@ function makePlayer(team, roleIndex) {
     facing: team === 0 ? 0 : Math.PI,
     stamina: 100,
     tackleCooldown: 0,
+    saveCooldown: 0,
     runPhase: Math.random() * Math.PI * 2,
   };
 }
@@ -69,7 +70,10 @@ export function resetKickoff(state, kickingTeam) {
     p.vx = 0;
     p.vy = 0;
     p.facing = p.team === kickingTeam ? (p.team === 0 ? 0 : Math.PI) : (p.team === 0 ? 0 : Math.PI);
-    p.tackleCooldown = 0;
+    // Kickoff protection: the side NOT kicking off cannot tackle for the
+    // first 1.2 s of play, so the taker gets a beat to move the ball on
+    // instead of losing it at the centre spot.
+    p.tackleCooldown = p.team === kickingTeam ? 0 : 1.2;
   }
   // The kickoff taker stands over the ball; their partner drops a step back.
   const taker = state.players.find((p) => p.team === kickingTeam && p.roleIndex === 4);
@@ -92,9 +96,12 @@ export function resetKickoff(state, kickingTeam) {
 }
 
 // Which team scored in a goal, given the goal it went into and the half.
+// The credit goes to the team ATTACKING that net: the side whose target the
+// goal is. (Verified against attackGoalX/homeSpot: in half 1 team 0 attacks
+// the right net and team 1 the left.)
 function scoringTeam(goalSide, half) {
   const leftAttacker = attackGoalX(0, half) === PITCH.x ? 0 : 1;
-  return goalSide === 'L' ? 1 - leftAttacker : leftAttacker;
+  return goalSide === 'L' ? leftAttacker : 1 - leftAttacker;
 }
 
 // The clock the crowd sees: 90 match minutes stretched over the real length.
@@ -134,7 +141,11 @@ function startGoal(state, goalSide, audio) {
   state.goalTeam = team;
   state.score[team] += 1;
   state.goalMinute = clockText(state);
-  state.scorers.push({ team, minute: state.goalMinute, name: `${TEAMS[team].short} #9` });
+  // Credit the player who actually struck the ball, not a fixed #9. If the
+  // last touch was an opponent (an own goal) or is unknown, fall back to 9.
+  const scorer = state.lastTouch;
+  const scorerNumber = scorer && scorer.team === team ? scorer.number : 9;
+  state.scorers.push({ team, minute: state.goalMinute, name: `${TEAMS[team].short} #${scorerNumber}` });
   state.phase = 'goal';
   state.phaseTimer = MATCH.goalCelebrationSeconds;
   state.crowdExcitement = 1;
@@ -156,6 +167,16 @@ function humanShoot(state, input, audio, clickPoint) {
   else {
     tx = goalX;
     ty = PITCH_CY + (shooter.y < PITCH_CY ? -38 : 38); // aim for a corner
+    // Even a deliberate shot is not laser-guided: the aim error grows with
+    // distance, and again when a defender is close enough to rush it. (A
+    // click shot keeps the pointer's exact aim — that is the player's own
+    // skill, not the engine's.)
+    const dAim = dist(shooter.x, shooter.y, goalX, PITCH_CY);
+    const foe = state.players
+      .filter((p) => p.team !== shooter.team)
+      .reduce((best, p) => (dist(p.x, p.y, shooter.x, shooter.y) < dist(best.x, best.y, shooter.x, shooter.y) ? p : best));
+    const rushed = dist(foe.x, foe.y, shooter.x, shooter.y) < 60 ? 18 : 0;
+    ty += (Math.random() * 2 - 1) * (18 + dAim * 0.08 + rushed);
   }
   const dGoal = dist(shooter.x, shooter.y, goalX, PITCH_CY);
   const power = clamp(1 - dGoal / 900, 0.45, 1);
@@ -326,7 +347,7 @@ export function updateMatch(state, input, audio, dt) {
       const run = aiTarget(p, state); // attackRun, via aiTarget's carrier branch
       if (run.shoot) {
         const goalX = attackGoalX(p.team, state.half);
-        strikeBall(state.ball, goalX, PITCH_CY + (p.y < PITCH_CY ? -34 : 34), run.power ?? 0.7);
+        strikeBall(state.ball, goalX, run.y ?? PITCH_CY, run.power ?? 0.7);
         registerShot(state, p.team, goalX, PITCH_CY, goalX);
         state.owner = null;
         state.lastTouch = p;
@@ -347,11 +368,17 @@ export function updateMatch(state, input, audio, dt) {
     }
   }
 
-  // Tackles: any defender close to the carrier can poke it loose.
+  // Tackles: only the closest defender gets a lunge at the carrier each
+  // frame — the whole swarm may not stab at the ball at once.
   if (state.owner) {
+    let tackler = null;
+    let bestD = Infinity;
     for (const p of state.players) {
-      if (p.team !== state.owner.team && tryTackle(p, state.ball, state)) break;
+      if (p.team === state.owner.team) continue;
+      const d = dist(p.x, p.y, state.ball.x, state.ball.y);
+      if (d < bestD) { bestD = d; tackler = p; }
     }
+    if (tackler) tryTackle(tackler, state.ball, state);
   }
 
   // Trapping: a loose, slow, grounded ball is collected by the nearest player.
@@ -379,6 +406,20 @@ export function updateMatch(state, input, audio, dt) {
     stepBall(state.ball, dt);
   }
   separatePlayers(state.players);
+
+  // Keeper saves: a loose shot that reaches the keeper can be caught or
+  // parried before it crosses the line.
+  for (const p of state.players) if (p.saveCooldown > 0) p.saveCooldown -= dt;
+  if (!state.owner) {
+    for (const p of state.players) {
+      if (p.roleIndex !== 0) continue;
+      if (trySave(p, state.ball)) {
+        state.lastTouch = p;
+        state.ballFreeTimer = 0.25;
+        break;
+      }
+    }
+  }
 
   // A goal ends the move.
   const scored = goalScored(state.ball);

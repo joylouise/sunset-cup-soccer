@@ -1,7 +1,7 @@
 // Sunset Cup — physics: ball flight, dribbling, kicks, tackles and the
 // goalposts. Pure functions over plain objects; no rendering or input here.
 
-import { BALL, GOAL, PITCH, PITCH_CY, PLAYER } from './config.js';
+import { BALL, GOAL, PITCH, PITCH_CX, PITCH_CY, PLAYER } from './config.js';
 
 export function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 export function dist(ax, ay, bx, by) { return Math.hypot(ax - bx, ay - by); }
@@ -98,6 +98,43 @@ export function settleInNet(ball, goalSide) {
 // A player can trap the ball when it is close, slow and on the ground.
 export function canTrap(p, ball) {
   return ball.z < 14 && Math.hypot(ball.vx, ball.vy) < 300 && dist(p.x, p.y, ball.x, ball.y) < PLAYER.radius + BALL.radius + 6;
+}
+
+// A keeper's save: when a shot is flying at his goal and reaches him, he
+// catches it if it arrives slowly enough to hold, or parries it away if it
+// is travelling too fast. His goal is the one he is standing in front of.
+// A catch is punted straight back up the pitch; a parry deflects the ball
+// back out and wide. Returns true when the save is made. (A shot from
+// 300 px arrives at roughly 340–460 px/s after friction, so the 650 px/s
+// catch threshold makes saves depend on the keeper's position, not luck.)
+export function trySave(keeper, ball) {
+  if (keeper.saveCooldown > 0) return false;
+  if (ball.z >= 26) return false; // over the bar: not his to save
+  const goalX = keeper.x < PITCH_CX ? PITCH.x : PITCH.x + PITCH.w;
+  const towardGoal = goalX === PITCH.x ? ball.vx < 0 : ball.vx > 0;
+  if (!towardGoal) return false;
+  if (Math.abs(ball.y - PITCH_CY) >= GOAL.halfHeight + 30) return false; // flying wide of the mouth
+  const d = dist(keeper.x, keeper.y, ball.x, ball.y);
+  if (d > 70) return false;
+  const speed = Math.hypot(ball.vx, ball.vy);
+  const away = goalX === PITCH.x ? 1 : -1; // direction back up the pitch
+  if (speed < 650 && d <= 19) {
+    // Caught: smother the shot and punt it back toward halfway.
+    ball.vx = away * 430;
+    ball.vy = (PITCH_CY - ball.y) * 1.2;
+    ball.vz = 130;
+    ball.z = Math.max(ball.z, 1);
+  } else if (d <= 24) {
+    // Too hot to hold: parry it back out and away from the middle.
+    ball.vx = -ball.vx * 0.4;
+    ball.vy = ball.vy * 0.4 + (ball.y <= PITCH_CY ? -60 : 60);
+    ball.vz = 90;
+    ball.z = Math.max(ball.z, 1);
+  } else {
+    return false;
+  }
+  keeper.saveCooldown = 0.6;
+  return true;
 }
 
 // Dribbling: the ball rides just ahead of its owner's feet.

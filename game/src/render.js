@@ -382,8 +382,16 @@ function MATCH_GOAL_AGE(state) {
 }
 
 function drawStatsPanel(ctx, state, title, subtitle) {
+  // Cap the scorers list so a goal-heavy match cannot push the stats rows
+  // off the card: at most six names, then one summary line. The card grows
+  // taller only when the list is long; a short list keeps the old size and
+  // layout exactly.
+  const MAX_SCORERS = 6;
+  const allLines = state.scorers.map((s) => `${s.minute}   ${s.name}`);
+  const lines = allLines.slice(0, MAX_SCORERS);
+  if (allLines.length > MAX_SCORERS) lines.push(`… and ${allLines.length - MAX_SCORERS} more`);
   const w = 620;
-  const h = 352;
+  const h = lines.length <= 4 ? 352 : 182 + lines.length * 22 + 16 + 48 + 34;
   const x = VIEW.width / 2 - w / 2;
   const y = VIEW.height / 2 - h / 2 + 10;
   ctx.fillStyle = 'rgba(10, 13, 22, 0.93)';
@@ -403,10 +411,9 @@ function drawStatsPanel(ctx, state, title, subtitle) {
   ctx.font = '900 54px system-ui, sans-serif';
   ctx.fillText(`${TEAMS[0].short}  ${state.score[0]} – ${state.score[1]}  ${TEAMS[1].short}`, VIEW.width / 2, y + 138);
 
-  // Scorers.
+  // Scorers (already capped above, with a summary line when truncated).
   ctx.font = '15px system-ui, sans-serif';
   ctx.fillStyle = '#dfe6f2';
-  const lines = state.scorers.map((s) => `${s.minute}   ${s.name}`);
   lines.forEach((line, i) => ctx.fillText(line, VIEW.width / 2, y + 182 + i * 22));
 
   // Stats rows.

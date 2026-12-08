@@ -41,12 +41,27 @@ export function aiTarget(player, state) {
 
   // Goalkeeper: hold the line, shuffle with the ball, dive when it comes in.
   if (player.roleIndex === 0) {
+    // With the ball in his hands the keeper does not keep it: he plays it
+    // out to a teammate in space, like a goal kick. (Otherwise a trapped
+    // ball stalls the match — his dive logic targets his own dribble.)
+    if (hasBall) {
+      const mate = bestPassTarget(player, state);
+      if (mate) return { x: mate.x, y: mate.y, speed: PLAYER.walkSpeed, passTo: mate };
+    }
     const ballThreat = (theirGoalX > myGoalX ? ball.vx < -60 : ball.vx > 60)
       || dist(ball.x, ball.y, myGoalX, PITCH_CY) < 260;
     const guardX = myGoalX + (theirGoalX > myGoalX ? 26 : -26);
-    const guardY = clamp(PITCH_CY + (ball.y - PITCH_CY) * 0.42, PITCH_CY - 95, PITCH_CY + 95);
-    if (ballThreat && dist(ball.x, ball.y, player.x, player.y) < 240) {
-      return { x: ball.x, y: ball.y, speed: PLAYER.walkSpeed * 1.45 };
+    const guardY = clamp(PITCH_CY + (ball.y - PITCH_CY) * 0.28, PITCH_CY - 95, PITCH_CY + 95);
+    if (ballThreat && dist(ball.x, ball.y, player.x, player.y) < 100) {
+      // A late lunge at where the ball is going, not a long chase: lead the
+      // shot by a fraction of a second, so he can only reach shots that are
+      // already close to his line — well-placed shots beat him. (Measured:
+      // a longer lead or a wider trigger lets him meet every shot on its
+      // line and nothing scores at all.)
+      const incoming = myGoalX < PITCH_CX ? ball.vx < -150 : ball.vx > 150;
+      const tx = incoming ? ball.x + ball.vx * 0.12 : ball.x;
+      const ty = incoming ? clamp(ball.y + ball.vy * 0.12, PITCH_CY - 95, PITCH_CY + 95) : ball.y;
+      return { x: tx, y: ty, speed: PLAYER.walkSpeed * 1.05 };
     }
     return { x: guardX, y: guardY, speed: PLAYER.walkSpeed * 0.9 };
   }
@@ -94,9 +109,12 @@ export function attackRun(player, state) {
     .reduce((best, p) => (dist(p.x, p.y, ball.x, ball.y) < dist(best.x, best.y, ball.x, ball.y) ? p : best));
   const pressure = dist(nearestFoe.x, nearestFoe.y, ball.x, ball.y);
 
-  // In range and not crowded: the AI takes the shot itself.
-  if (dGoal < 330 && pressure > 70) {
-    return { x: theirGoalX, y: goalY + (player.y < PITCH_CY ? -34 : 34), speed: PLAYER.walkSpeed, shoot: true, power: clamp(1 - dGoal / 700, 0.45, 0.95) };
+  // In range and not crowded: the AI takes the shot itself. The aim is not
+  // perfect: the error grows with distance and with a defender closing in,
+  // so long or rushed shots can fly wide of the mouth or over the bar.
+  if (dGoal < 300 && pressure > 80) {
+    const err = (Math.random() * 2 - 1) * (24 + dGoal * 0.12 + (pressure < 110 ? 26 : 0));
+    return { x: theirGoalX, y: goalY + (player.y < PITCH_CY ? -34 : 34) + err, speed: PLAYER.walkSpeed, shoot: true, power: clamp(1 - dGoal / 700, 0.45, 0.95) };
   }
   // Pressed hard: pass sideways to a mate in space.
   if (pressure < 46) {
@@ -134,13 +152,19 @@ export function bestPassTarget(player, state) {
   return best;
 }
 
-// A defender's tackle: when an opponent dribbles past, a close defender pokes
-// the ball loose. Returns true when the tackle lands.
+// A defender's tackle: when an opponent dribbles past, a close defender
+// lunges for the ball. The lunge is a gamble, not a certainty — a beaten
+// defender is left on the wrong side of the ball while he recovers.
+// Returns true when the tackle lands.
 export function tryTackle(defender, ball, state) {
   if (!state.owner || state.owner.team === defender.team) return false;
   if (defender.tackleCooldown > 0) return false;
   if (ball.z > 14) return false;
   if (dist(defender.x, defender.y, ball.x, ball.y) > PLAYER.radius + BALL.radius + 8) return false;
+  if (Math.random() >= 0.55) {
+    defender.tackleCooldown = 0.9; // whiffed: the carrier keeps the ball
+    return false;
+  }
   defender.tackleCooldown = 0.55;
   const a = angleTo(defender.x, defender.y, state.owner.x, state.owner.y) + Math.PI;
   ball.vx = Math.cos(a) * 190;
